@@ -1,0 +1,8 @@
+.{
+    .name = .anne_log,
+    .version = "1.0.0",
+    .minimum_zig_version = "0.15.1",
+    .fingerprint = 0x22d670c04c355bf4,
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "README.md" },
+}
