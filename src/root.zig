@@ -8,22 +8,17 @@ const std = @import("std");
 const builtin = @import("builtin");
 const File = std.fs.File;
 
+const INFO_PREFIX = "INFO\t";
+const ERR_PREFIX = "ERROR\t";
+
 var test_wiped = false;
 
-/// The `Log` is what holds and handles the actual writing to the file.
-pub const Log = struct {
+const FileBackend = struct {
     mutex: std.Thread.Mutex = std.Thread.Mutex{},
     file: File,
 
-    pub const Options = struct {
-        file_path: []const u8 = "log.txt",
-        truncate: bool = !builtin.is_test,
-        buffer_size: usize = 4096,
-    };
-
     const S = @This();
-    /// Creates a new logger.
-    pub fn init(opts: Options) !S {
+    pub fn init(opts: Log.Options) !S {
         // force truncate the first logger of a unit tests run.
         const truncate = opts.truncate or (builtin.is_test and !@atomicRmw(bool, &test_wiped, .Xchg, true, .seq_cst));
 
@@ -34,6 +29,145 @@ pub const Log = struct {
 
         return S{
             .file = file,
+        };
+    }
+
+    pub fn info(s: *S, comptime format: []const u8, args: anytype) void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+
+        var write_buffer: [1024]u8 = undefined;
+        var writer = s.file.writerStreaming(write_buffer[0..]);
+        defer writer.end() catch {};
+        writer.interface.print(INFO_PREFIX ++ format ++ "\n", args) catch return;
+    }
+
+    pub fn err(s: *S, comptime format: []const u8, args: anytype) void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+
+        var write_buffer: [4096]u8 = undefined;
+        var writer = s.file.writerStreaming(write_buffer[0..]);
+        defer writer.end() catch {};
+        writer.interface.print(ERR_PREFIX ++ format ++ "\n", args) catch return;
+
+        if (!builtin.strip_debug_info and !builtin.target.cpu.arch.isWasm()) {
+            if (std.debug.getSelfDebugInfo()) |dbg| {
+                const addr = @returnAddress();
+                std.debug.writeCurrentStackTrace(&writer.interface, dbg, .no_color, addr) catch return;
+            } else |_| {}
+        }
+    }
+
+    pub fn deinit(s: *S) void {
+        s.file.close();
+    }
+};
+
+const StdBackend = struct {
+    mutex: std.Thread.Mutex = std.Thread.Mutex{},
+    stdout: File,
+    stderr: File,
+
+    const S = @This();
+    pub fn init(opts: Log.Options) !S {
+        _ = opts;
+        return S{
+            .stdout = std.fs.File.stdout(),
+            .stderr = std.fs.File.stderr(),
+        };
+    }
+
+    pub fn info(s: *S, comptime format: []const u8, args: anytype) void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+
+        var write_buffer: [1024]u8 = undefined;
+        var writer = s.stdout.writerStreaming(write_buffer[0..]);
+        defer writer.end() catch {};
+        writer.interface.print(INFO_PREFIX ++ format ++ "\n", args) catch return;
+    }
+
+    pub fn err(s: *S, comptime format: []const u8, args: anytype) void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+
+        var write_buffer: [4096]u8 = undefined;
+        var writer = s.stderr.writerStreaming(write_buffer[0..]);
+        defer writer.end() catch {};
+        writer.interface.print(ERR_PREFIX ++ format ++ "\n", args) catch return;
+
+        if (!builtin.strip_debug_info and !builtin.target.cpu.arch.isWasm()) {
+            if (std.debug.getSelfDebugInfo()) |dbg| {
+                const addr = @returnAddress();
+                std.debug.writeCurrentStackTrace(&writer.interface, dbg, .no_color, addr) catch return;
+            } else |_| {}
+        }
+    }
+
+    pub fn deinit(s: *S) void {
+        _ = s;
+    }
+};
+
+const CustomBackend = struct {
+    custom_function: *const fn (str: [:0]u8) void,
+
+    const S = @This();
+    pub fn init(opts: Log.Options) !S {
+        const f = opts.custom_function orelse return error.NoCustomFunctionSpecified;
+        return S{
+            .custom_function = f,
+        };
+    }
+
+    pub fn info(s: *S, comptime format: []const u8, args: anytype) void {
+        // silently drops messages that are too long.
+        var buf: [8192]u8 = undefined;
+        const filled_buf = std.fmt.bufPrintZ(buf[0..], INFO_PREFIX ++ format ++ "\n", args) catch {
+            return;
+        };
+        s.custom_function(filled_buf);
+    }
+
+    pub fn err(s: *S, comptime format: []const u8, args: anytype) void {
+        var buf: [8192]u8 = undefined;
+        const filled_buf = std.fmt.bufPrintZ(buf[0..], ERR_PREFIX ++ format ++ "\n", args) catch {
+            return;
+        };
+        s.custom_function(filled_buf);
+    }
+
+    pub fn deinit(s: *S) void {
+        _ = s;
+    }
+};
+
+fn pickBackend() type {
+    return switch (builtin.os.tag) {
+        .windows, .macos => FileBackend,
+        .linux => if (builtin.abi == .android) StdBackend else FileBackend,
+        .ios => StdBackend,
+        else => CustomBackend,
+    };
+}
+
+/// The `Log` is what holds and handles the actual writing to the file.
+pub const Log = struct {
+    backend: pickBackend(),
+
+    pub const Options = struct {
+        file_path: []const u8 = "log.txt",
+        truncate: bool = !builtin.is_test,
+        buffer_size: usize = 4096,
+        custom_function: ?*const fn ([:0]u8) void = null,
+    };
+
+    const S = @This();
+    /// Creates a new logger.
+    pub fn init(opts: Options) !S {
+        return .{
+            .backend = try pickBackend().init(opts),
         };
     }
 
@@ -51,39 +185,18 @@ pub const Log = struct {
     /// Can be used on a const logger, because mutation is handled internally through a mutex.
     pub fn info(s: *const S, comptime format: []const u8, args: anytype) void {
         var s2: *S = @constCast(s);
-
-        s2.mutex.lock();
-        defer s2.mutex.unlock();
-
-        var write_buffer: [1024]u8 = undefined;
-        var writer = s.file.writerStreaming(write_buffer[0..]);
-        defer writer.end() catch {};
-        writer.interface.print("INFO\t" ++ format ++ "\n", args) catch return;
+        s2.backend.info(format, args);
     }
 
     /// Prints an error message to the log file.
     /// Can be used on a const logger, because mutation is handled internally through a mutex.
     pub fn err(s: *const S, comptime format: []const u8, args: anytype) void {
         var s2: *S = @constCast(s);
-
-        s2.mutex.lock();
-        defer s2.mutex.unlock();
-
-        var write_buffer: [4096]u8 = undefined;
-        var writer = s.file.writerStreaming(write_buffer[0..]);
-        defer writer.end() catch {};
-        writer.interface.print("ERROR\t" ++ format ++ "\n", args) catch return;
-
-        if (!builtin.strip_debug_info and !builtin.target.cpu.arch.isWasm()) {
-            if (std.debug.getSelfDebugInfo()) |dbg| {
-                const addr = @returnAddress();
-                std.debug.writeCurrentStackTrace(&writer.interface, dbg, .no_color, addr) catch return;
-            } else |_| {}
-        }
+        s2.backend.err(format, args);
     }
 
     pub fn deinit(s: *S) void {
-        s.file.close();
+        s.backend.deinit();
     }
 };
 
@@ -155,8 +268,17 @@ pub const LogScope = struct {
     }
 };
 
+test "compile" {
+    std.testing.refAllDecls(pickBackend());
+}
+
+// TODO right now this is used only if you overwrite the code in pickBackend. we should have a way to override the backend for the custom one. can't figure out a nice way to do it at comptime without a generic.
+fn customFunctionTest(str: [:0]u8) void {
+    std.debug.print("{s}", .{str});
+}
+
 test "log info error" {
-    var log = try Log.init(.{});
+    var log = try Log.init(.{ .custom_function = &customFunctionTest });
     defer log.deinit();
 
     log.info("info 1", .{});
